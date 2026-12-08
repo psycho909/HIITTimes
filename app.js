@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '1.3'; // 每次更新都要改，畫面上會顯示
+const APP_VERSION = '1.4'; // 每次更新都要改，畫面上會顯示
 
 /* ---------- 工具 ---------- */
 const $ = (s, r = document) => r.querySelector(s);
@@ -27,7 +27,7 @@ const TYPES = {
 };
 
 /* ---------- 資料 ---------- */
-const DEFAULT_SETTINGS = { voice: true, engine: 'clips', duck: true, rate: 1.05, countdown: 3, prep: 5, wake: true, bgAudio: false, voiceURI: '' };
+const DEFAULT_SETTINGS = { voice: true, engine: 'clips', duck: true, rate: 1.05, countdown: 3, prep: 5, wakeMode: 'video', bgAudio: false, voiceURI: '' };
 const settings = Object.assign({}, DEFAULT_SETTINGS, store.get('settings', {}));
 const saveSettings = () => store.set('settings', settings);
 
@@ -192,11 +192,28 @@ const cue = {
 
 /* ---------- 螢幕常亮 / 背景音軌 ---------- */
 let wakeLock = null;
-async function lockScreen() {
-  if (!settings.wake || !('wakeLock' in navigator) || wakeLock) return;
-  try { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.addEventListener('release', () => { wakeLock = null; }); } catch {}
+// 螢幕常亮：預設用無聲循環影片（沒有音軌，不會影響 Spotify）。
+// 系統 Wake Lock API 在 iPhone 上報時會讓 Spotify 暫停（實測 2026-12-08），只當選項。
+let keepVideo = null;
+function lockScreen() {
+  if (settings.wakeMode === 'video') {
+    if (!keepVideo) {
+      keepVideo = document.createElement('video');
+      keepVideo.src = 'media/keepawake.mp4';
+      keepVideo.muted = true; keepVideo.loop = true; keepVideo.playsInline = true;
+      keepVideo.setAttribute('muted', ''); keepVideo.setAttribute('playsinline', '');
+      keepVideo.style.cssText = 'position:fixed;left:0;bottom:0;width:2px;height:2px;opacity:.01;pointer-events:none;';
+      document.body.appendChild(keepVideo);
+    }
+    keepVideo.play().catch(() => {});
+  } else if (settings.wakeMode === 'api' && 'wakeLock' in navigator && !wakeLock) {
+    navigator.wakeLock.request('screen').then(l => { wakeLock = l; l.addEventListener('release', () => { wakeLock = null; }); }).catch(() => {});
+  }
 }
-function unlockScreen() { try { wakeLock?.release(); } catch {} wakeLock = null; }
+function unlockScreen() {
+  keepVideo?.pause();
+  try { wakeLock?.release(); } catch {} wakeLock = null;
+}
 
 let bgAudio = null;
 function silentWavURL() {
@@ -589,7 +606,7 @@ function renderSettings() {
     <div class="field"><span class="lbl">試聽語音<span class="hint" id="audioDiag">${audioDiag()}</span></span><button class="btn ghost sm" id="testVoice">播放</button></div>
   </div>
   <div class="card">
-    <div class="field"><span class="lbl">計時中螢幕常亮</span>${switchHTML('s.wake', settings.wake)}</div>
+    <div class="field"><span class="lbl">計時中螢幕常亮<span class="hint">${{ video: '用無聲影片保持螢幕亮著，不影響音樂。', api: '系統方式最穩定，但在 iPhone 上報時會讓 Spotify 暫停。', off: '可改到 iPhone 設定 →「螢幕顯示與亮度」→「自動鎖定」設為「永不」。' }[settings.wakeMode]}</span></span><select class="pick" data-s="wakeMode">${opt([['video', '無聲影片'], ['api', '系統方式'], ['off', '關閉']], settings.wakeMode)}</select></div>
     <div class="field"><span class="lbl">鎖屏報時（實驗）<span class="hint">鎖屏時也盡量繼續報時，但會讓 Spotify 暫停。在 iPhone 網頁上「鎖屏報時」和「邊聽音樂」只能選一個。</span></span>${switchHTML('s.bgAudio', settings.bgAudio)}</div>
   </div>
   <div class="card">
@@ -603,9 +620,9 @@ $('#settings').addEventListener('change', e => {
   if (t.dataset.toggle?.startsWith('s.')) settings[t.dataset.toggle.slice(2)] = t.checked;
   else if (t.dataset.s) {
     const k = t.dataset.s;
-    settings[k] = k === 'voiceURI' || k === 'engine' ? t.value : k === 'duck' ? t.value === '1' : Number(t.value);
+    settings[k] = ['voiceURI', 'engine', 'wakeMode'].includes(k) ? t.value : k === 'duck' ? t.value === '1' : Number(t.value);
     if (k === 'voiceURI') pickVoice();
-    if (k === 'engine' || k === 'duck') renderSettings();
+    if (['engine', 'duck', 'wakeMode'].includes(k)) renderSettings();
   }
   saveSettings(); updateVoiceChip(); applySession();
 });
