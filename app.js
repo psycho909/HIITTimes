@@ -1,4 +1,5 @@
 'use strict';
+const APP_VERSION = '1.3'; // 每次更新都要改，畫面上會顯示
 
 /* ---------- 工具 ---------- */
 const $ = (s, r = document) => r.querySelector(s);
@@ -104,10 +105,10 @@ function speak(text, { interrupt = true } = {}) {
 }
 function updateVoiceChip() {
   const el = $('#voiceState'); if (!el) return;
-  el.textContent = !settings.voice ? '語音關' : settings.engine === 'clips' ? '預錄語音' : '系統語音';
+  const v = !settings.voice ? '語音關' : settings.engine === 'clips' ? (settings.bgAudio ? '鎖屏報時（會暫停音樂）' : '預錄語音') : '系統語音';
+  el.textContent = `v${APP_VERSION}・${v}`;
 }
 
-const APP_VERSION = '1.2';
 function audioDiag() {
   if (settings.engine !== 'clips') return '系統語音模式';
   const st = { running: '已啟動', suspended: '暫停中', interrupted: '被中斷', closed: '已關閉' };
