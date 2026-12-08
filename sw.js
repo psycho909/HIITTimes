@@ -1,4 +1,4 @@
-const CACHE = 'hiit-v6';
+const CACHE = 'hiit-v7';
 const ASSETS = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png', 'audio/voice.mp3', 'audio/voice.json', 'media/keepawake.mp4', 'fonts/barlow-condensed-600-digits.woff2', 'fonts/barlow-condensed-700-digits.woff2'];
 
 self.addEventListener('install', e => {

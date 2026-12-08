@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '1.5'; // 每次更新都要改，畫面上會顯示
+const APP_VERSION = '1.6'; // 每次更新都要改，畫面上會顯示
 
 /* ---------- 工具 ---------- */
 const $ = (s, r = document) => r.querySelector(s);
@@ -369,7 +369,7 @@ function closeRun() {
 function renderRun() {
   const el = $('#run');
   if (run.done) {
-    el.style.setProperty('--seg', 'var(--warm)');
+    el.style.setProperty('--seg', 'var(--ok)');
     el.className = 'done';
     $('#runName').textContent = '訓練完成';
     $('#runClock').textContent = fmt(history[0]?.sec ?? run.offset / 1000);
