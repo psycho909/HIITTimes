@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>聲音並存測試</title>
+<style>
+  body { margin: 0; padding: 24px 18px; background: #0c0c0d; color: #f4f4f2; font: 17px/1.5 -apple-system, "PingFang TC", sans-serif; }
+  h1 { font-size: 22px; margin: 0 0 6px; }
+  p { color: #9a9a96; font-size: 14px; margin: 0 0 18px; }
+  button { display: block; width: 100%; margin: 0 0 12px; padding: 18px; border: 0; border-radius: 14px; font: inherit; font-weight: 700; text-align: left; }
+  button small { display: block; font-weight: 400; font-size: 13px; opacity: .75; }
+  .a { background: #3ed598; color: #0c0c0d; } .b { background: #3ea6ff; color: #0c0c0d; } .c { background: #2a2a2e; color: #f4f4f2; }
+  #log { font-size: 13px; color: #9a9a96; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>聲音並存測試</h1>
+<p>先讓 Spotify 播音樂，再回到這頁依序點 A、B、C。每個按鈕會唸「高強度，1分鐘」和「3、2、1」。請記下每個按鈕後音樂的反應：<b>照常／變小聲／暫停</b>。</p>
+<button class="a" data-t="ambient">A　音效檔・混音<small>預期：音樂照常，語音疊在上面（靜音撥桿開啟時會沒聲音）</small></button>
+<button class="b" data-t="transient">B　音效檔・壓低音樂<small>預期：說話時音樂變小聲，說完恢復</small></button>
+<button class="c" data-t="speech">C　系統語音（目前版本）<small>對照組：你回報會讓 Spotify 暫停</small></button>
+<div id="log"></div>
+<script>
+const log = m => { document.getElementById('log').textContent += m + '\n'; };
+log('audioSession API：' + ('audioSession' in navigator ? '有（type=' + navigator.audioSession.type + '）' : '沒有'));
+log(navigator.userAgent.replace(/.*?\((.*?)\).*/, '$1'));
+
+let ctx = null, buf = null, meta = null;
+async function load() {
+  if (buf) return;
+  const [m, a] = await Promise.all([fetch('audio/voice.json').then(r => r.json()), fetch('audio/voice.mp3').then(r => r.arrayBuffer())]);
+  meta = m; buf = await ctx.decodeAudioData(a);
+}
+function play(seq) {
+  let t = ctx.currentTime + 0.05;
+  for (const [key, at] of seq) {
+    const [off, dur] = meta[key];
+    const src = ctx.createBufferSource(); src.buffer = buf; src.connect(ctx.destination);
+    const when = at == null ? t : ctx.currentTime + at;
+    src.start(when, off, dur); t = when + dur + 0.02;
+  }
+}
+document.querySelectorAll('button').forEach(b => b.onclick = async () => {
+  const t = b.dataset.t;
+  if (t === 'speech') {
+    const say = x => { const u = new SpeechSynthesisUtterance(x); u.lang = 'zh-TW'; speechSynthesis.speak(u); };
+    say('高強度，1分鐘'); setTimeout(() => say('3'), 2000); setTimeout(() => say('2'), 3000); setTimeout(() => say('1'), 4000);
+    log('C 播放'); return;
+  }
+  try {
+    if ('audioSession' in navigator) navigator.audioSession.type = t;
+    if (!ctx) ctx = new (window.AudioContext || window.webkitAudioContext)();
+    await ctx.resume();
+    await load();
+    play([['w_高強度'], ['m1'], ['n3', 2], ['n2', 3], ['n1', 4]]);
+    log((t === 'ambient' ? 'A' : 'B') + ' 播放（session=' + (navigator.audioSession?.type ?? '無') + '）');
+  } catch (e) { log('錯誤：' + e.message); }
+});
+</script>
+</body>
+</html>
