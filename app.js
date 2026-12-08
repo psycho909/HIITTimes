@@ -26,7 +26,7 @@ const TYPES = {
 };
 
 /* ---------- 資料 ---------- */
-const DEFAULT_SETTINGS = { voice: true, rate: 1.05, countdown: 3, prep: 5, wake: true, bgAudio: false, voiceURI: '' };
+const DEFAULT_SETTINGS = { voice: true, engine: 'clips', duck: true, rate: 1.05, countdown: 3, prep: 5, wake: true, bgAudio: false, voiceURI: '' };
 const settings = Object.assign({}, DEFAULT_SETTINGS, store.get('settings', {}));
 const saveSettings = () => store.set('settings', settings);
 
@@ -104,8 +104,61 @@ function speak(text, { interrupt = true } = {}) {
 }
 function updateVoiceChip() {
   const el = $('#voiceState'); if (!el) return;
-  el.textContent = !synth ? '此瀏覽器不支援語音' : settings.voice ? '語音開' : '語音關';
+  el.textContent = !settings.voice ? '語音關' : settings.engine === 'clips' ? '預錄語音' : '系統語音';
 }
+
+/* ---------- 預錄語音（Web Audio，說話時壓低音樂、可與 Spotify 並存） ---------- */
+const AC = window.AudioContext || window.webkitAudioContext;
+const clip = { ctx: null, buf: null, meta: null, active: [] };
+const sessionType = () => settings.bgAudio ? 'playback' : settings.duck ? 'transient' : 'ambient';
+function applySession() { try { if ('audioSession' in navigator) navigator.audioSession.type = sessionType(); } catch {} }
+function ensureCtx() { if (!clip.ctx && AC) { applySession(); clip.ctx = new AC(); } return clip.ctx; }
+const clipReady = Promise.all([
+  fetch('audio/voice.json').then(r => r.json()),
+  fetch('audio/voice.mp3').then(r => r.arrayBuffer()),
+]).then(async ([m, a]) => { clip.meta = m; const c = ensureCtx(); if (c) clip.buf = await c.decodeAudioData(a); })
+  .catch(e => console.warn('voice clips', e));
+
+// 必須在點擊當下呼叫，iOS 才允許出聲
+function wakeAudio() {
+  if (settings.engine !== 'clips') return;
+  applySession();
+  const c = ensureCtx();
+  if (c && c.state !== 'running') c.resume().catch(() => {});
+}
+function playClips(keys) {
+  if (!clip.buf) return;
+  const c = clip.ctx;
+  if (c.state !== 'running') c.resume().catch(() => {});
+  stopClips();
+  let t = c.currentTime + 0.03;
+  for (const k of keys) {
+    const m = clip.meta[k]; if (!m) continue;
+    const src = c.createBufferSource(); src.buffer = clip.buf; src.connect(c.destination);
+    src.start(t, m[0], m[1]); t += m[1] + 0.04;
+    clip.active.push(src);
+  }
+}
+function stopClips() { clip.active.forEach(x => { try { x.stop(); } catch {} }); clip.active = []; }
+
+const clipLabel = seg => (clip.meta && clip.meta['w_' + seg.name]) ? 'w_' + seg.name : 'w_' + TYPES[seg.type].label;
+function durKeys(sec) {
+  sec = Math.round(sec); const m = Math.min(Math.floor(sec / 60), 60), r = sec % 60;
+  if (!m) return r ? [`s${r}`] : [];
+  return r ? [`mm${m}`, `s${r}`] : [`m${m}`];
+}
+// 統一出口：預錄模式只用音檔，不碰系統語音（系統語音會暫停 Spotify）
+function say(keys, text, opts) {
+  if (!settings.voice) return;
+  if (settings.engine === 'clips') playClips(keys); else speak(text, opts);
+}
+function stopVoice() { if (settings.engine === 'clips') stopClips(); else synth?.cancel(); }
+const cue = {
+  seg: seg => seg.type === 'prep' ? say(['w_準備'], '準備') : say([clipLabel(seg), ...durKeys(seg.sec)], `${seg.name}，${sayDur(seg.sec)}`),
+  remain: (seg, r, pre = []) => say([...pre.map(w => 'w_' + w), clipLabel(seg), 'w_剩', ...durKeys(r)], `${pre.map(w => w + '，').join('')}${seg.name}，剩${sayDur(r)}`),
+  count: n => say([`n${n}`], String(n)),
+  word: w => say(['w_' + w], w, { interrupt: w !== '訓練完成' }),
+};
 
 /* ---------- 螢幕常亮 / 背景音軌 ---------- */
 let wakeLock = null;
@@ -150,10 +203,7 @@ function locate(ms) {
   return { idx: last, seg: run.tl[last], remain: 0, inSeg: run.tl[last].sec };
 }
 
-function announce(seg) {
-  if (seg.type === 'prep') speak('準備');
-  else speak(`${seg.name}，${sayDur(seg.sec)}`);
-}
+const announce = seg => cue.seg(seg);
 
 function startWorkout() {
   const tl = buildTimeline(workout, true);
@@ -161,7 +211,8 @@ function startWorkout() {
   run.tl = tl; run.total = totalSec(tl);
   run.offset = 0; run.startAt = Date.now(); run.running = true; run.active = true; run.done = false;
   run.lastIdx = 0; run.lastCount = null; run.lastTick = Date.now();
-  announce(tl[0]); // 在點擊當下說話，解鎖 iOS 語音
+  wakeAudio();
+  announce(tl[0]); // 在點擊當下出聲，解鎖 iOS 音訊
   startBgAudio(); lockScreen();
   document.body.classList.add('running');
   $('#idle').hidden = true; $('#run').hidden = false; $('#runBanner').hidden = true;
@@ -183,7 +234,7 @@ function tick() {
   if (idx !== run.lastIdx) {
     run.lastIdx = idx; run.lastCount = null;
     if (jumped) {
-      speak(`${seg.name}，剩${sayDur(Math.ceil(remain))}`);
+      cue.remain(seg, Math.ceil(remain));
       showBanner(`已校正：目前是「${seg.name}」`);
     } else announce(seg);
   } else if (jumped) {
@@ -194,7 +245,7 @@ function tick() {
   if (run.running && !jumped && settings.countdown > 0 && n <= settings.countdown && n >= 1
       && n !== run.lastCount && inSeg > 1.2) {
     run.lastCount = n;
-    speak(String(n));
+    cue.count(n);
   }
   renderRun();
 }
@@ -209,12 +260,13 @@ function pauseResume() {
   if (!run.active || run.done) return;
   if (run.running) {
     run.offset = elapsedMs(); run.running = false;
-    synth?.cancel(); stopBgAudio(); unlockScreen();
-    speak('暫停');
+    stopVoice(); stopBgAudio(); unlockScreen();
+    cue.word('暫停');
   } else {
     run.startAt = Date.now() - run.offset; run.running = true; run.lastTick = Date.now();
     const { seg, remain } = locate(run.offset);
-    speak(`繼續，${seg.name}，剩${sayDur(Math.ceil(remain))}`);
+    wakeAudio();
+    cue.remain(seg, Math.ceil(remain), ['繼續']);
     startBgAudio(); lockScreen();
   }
   renderRun();
@@ -236,20 +288,21 @@ function jump(dir) {
   run.lastTick = Date.now();
   const n = locate(run.offset);
   run.lastIdx = n.idx; run.lastCount = null;
+  wakeAudio();
   announce(n.seg);
   renderRun();
 }
 
 function finish(completed) {
   const ms = Math.min(elapsedMs(), run.total * 1000);
-  stopTicker(); synth?.cancel();
+  stopTicker(); stopVoice();
   run.running = false; run.done = true; run.offset = ms;
   const workSec = Math.round(ms / 1000) - (run.tl[0]?.type === 'prep' ? Math.min(run.tl[0].sec, Math.round(ms / 1000)) : 0);
   if (completed || workSec >= 30) {
     history.unshift({ id: uid(), at: Date.now(), name: workout.name || summaryName(workout), sec: workSec, completed });
     history = history.slice(0, 500); saveHistory();
   }
-  if (completed) speak('訓練完成', { interrupt: false });
+  if (completed) cue.word('訓練完成');
   stopBgAudio(); unlockScreen();
   renderRun();
 }
@@ -296,6 +349,7 @@ function renderRun() {
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && run.active && !run.done) {
+    if (run.running) wakeAudio();
     tick();
     if (run.running) lockScreen();
   }
@@ -328,7 +382,7 @@ function renderIdle() {
       <div class="field"><span class="lbl" style="color:var(--rest);font-weight:700">休息</span>${durHTML('simple.rest', w.simple.rest)}</div>
     </div>`;
   } else {
-    h += `<p class="note">每一組依序跑完下面所有段落，每段開始時會語音報出名稱與時間。</p>`;
+    h += `<p class="note">每一組依序跑完下面所有段落，每段開始時會語音報出名稱與時間。${settings.voice && settings.engine === 'clips' ? '（預錄語音會把自訂段名唸成它的類型）' : ''}</p>`;
     w.segments.forEach((s, i) => {
       h += `<div class="seg" data-i="${i}">
         <div class="stripe" style="background:${TYPES[s.type].color}"></div>
@@ -495,15 +549,18 @@ function renderSettings() {
   $('#settings').innerHTML = `
   <div class="card">
     <div class="field"><span class="lbl">語音播報</span>${switchHTML('s.voice', settings.voice)}</div>
+    <div class="field"><span class="lbl">語音來源<span class="hint">${settings.engine === 'clips' ? '可邊聽 Spotify 邊報時。自訂段名會唸成它的類型（中強度／高強度／休息）。' : '可唸出自訂段名，但在 iPhone 上會讓 Spotify 暫停。'}</span></span><select class="pick" data-s="engine">${opt([['clips', '預錄語音'], ['speech', '系統語音']], settings.engine)}</select></div>
+    ${settings.engine === 'clips' ? `
+    <div class="field"><span class="lbl">背景音樂<span class="hint">${settings.duck ? '說話時音樂自動變小聲，說完恢復。' : '音樂音量不變；手機開靜音撥桿時會聽不到提示。'}</span></span><select class="pick" data-s="duck">${opt([[1, '說話時壓低'], [0, '不壓低']], settings.duck ? 1 : 0)}</select></div>` : `
     <div class="field"><span class="lbl">中文語音</span><select class="pick" data-s="voiceURI">${opt([['', '自動（台灣中文優先）'], ...voices.map(v => [v.voiceURI, `${v.name}（${v.lang}）`])], settings.voiceURI)}</select></div>
-    <div class="field"><span class="lbl">語速</span><select class="pick" data-s="rate">${opt([[0.9, '慢'], [1.05, '正常'], [1.2, '快']], settings.rate)}</select></div>
+    <div class="field"><span class="lbl">語速</span><select class="pick" data-s="rate">${opt([[0.9, '慢'], [1.05, '正常'], [1.2, '快']], settings.rate)}</select></div>`}
     <div class="field"><span class="lbl">換段前倒數<span class="hint">每段結束前唸「3、2、1」</span></span><select class="pick" data-s="countdown">${opt([[0, '關閉'], [3, '3 秒'], [5, '5 秒'], [10, '10 秒']], settings.countdown)}</select></div>
     <div class="field"><span class="lbl">開始前準備</span><select class="pick" data-s="prep">${opt([[0, '不需要'], [5, '5 秒'], [10, '10 秒'], [15, '15 秒']], settings.prep)}</select></div>
     <div class="field"><span class="lbl">試聽語音</span><button class="btn ghost sm" id="testVoice">播放</button></div>
   </div>
   <div class="card">
     <div class="field"><span class="lbl">計時中螢幕常亮</span>${switchHTML('s.wake', settings.wake)}</div>
-    <div class="field"><span class="lbl">鎖屏報時（實驗）<span class="hint">播放靜音音軌讓網頁在鎖屏時繼續跑。可能會讓 Spotify 暫停，請實測。</span></span>${switchHTML('s.bgAudio', settings.bgAudio)}</div>
+    <div class="field"><span class="lbl">鎖屏報時（實驗）<span class="hint">鎖屏時也盡量繼續報時，但會讓 Spotify 暫停。在 iPhone 網頁上「鎖屏報時」和「邊聽音樂」只能選一個。</span></span>${switchHTML('s.bgAudio', settings.bgAudio)}</div>
   </div>
   <div class="card">
     <div class="field"><span class="lbl">加到主畫面<span class="hint">Safari 點「分享」→「加入主畫面」，就能全螢幕開啟、離線使用。</span></span></div>
@@ -515,16 +572,19 @@ $('#settings').addEventListener('change', e => {
   const t = e.target;
   if (t.dataset.toggle?.startsWith('s.')) settings[t.dataset.toggle.slice(2)] = t.checked;
   else if (t.dataset.s) {
-    const k = t.dataset.s; settings[k] = k === 'voiceURI' ? t.value : Number(t.value);
+    const k = t.dataset.s;
+    settings[k] = k === 'voiceURI' || k === 'engine' ? t.value : k === 'duck' ? t.value === '1' : Number(t.value);
     if (k === 'voiceURI') pickVoice();
+    if (k === 'engine' || k === 'duck') renderSettings();
   }
-  saveSettings(); updateVoiceChip();
+  saveSettings(); updateVoiceChip(); applySession();
 });
 $('#settings').addEventListener('click', e => {
   if (e.target.id === 'testVoice') {
     if (!settings.voice) { alert('請先開啟語音播報'); return; }
-    speak('高強度，1分鐘');
-    if (settings.countdown) setTimeout(() => speak('3'), 2200), setTimeout(() => speak('2'), 3200), setTimeout(() => speak('1'), 4200);
+    wakeAudio();
+    cue.seg({ name: '高強度', type: 'hard', sec: 60 });
+    if (settings.countdown) [3, 2, 1].forEach((n, i) => setTimeout(() => cue.count(n), 2200 + i * 1000));
   }
 });
 
