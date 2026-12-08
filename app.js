@@ -107,27 +107,56 @@ function updateVoiceChip() {
   el.textContent = !settings.voice ? '語音關' : settings.engine === 'clips' ? '預錄語音' : '系統語音';
 }
 
+const APP_VERSION = '1.2';
+function audioDiag() {
+  if (settings.engine !== 'clips') return '系統語音模式';
+  const st = { running: '已啟動', suspended: '暫停中', interrupted: '被中斷', closed: '已關閉' };
+  return `音訊：${clip.ctx ? st[clip.ctx.state] || clip.ctx.state : '尚未啟動（點任一處）'}・音檔：${clip.buf ? '就緒' : clipRaw ? '解碼中' : '下載中'}・模式：${('audioSession' in navigator) ? navigator.audioSession.type : '不支援'}${clip.err ? '・' + clip.err : ''}`;
+}
+
 /* ---------- 預錄語音（Web Audio，說話時壓低音樂、可與 Spotify 並存） ---------- */
 const AC = window.AudioContext || window.webkitAudioContext;
 const clip = { ctx: null, buf: null, meta: null, active: [] };
 const sessionType = () => settings.bgAudio ? 'playback' : settings.duck ? 'transient' : 'ambient';
 function applySession() { try { if ('audioSession' in navigator) navigator.audioSession.type = sessionType(); } catch {} }
-function ensureCtx() { if (!clip.ctx && AC) { applySession(); clip.ctx = new AC(); } return clip.ctx; }
+// 音檔先下載；AudioContext 一定要在使用者點擊當下才建立（iOS 規定），之後才解碼
+let clipRaw = null, decoding = null;
 const clipReady = Promise.all([
   fetch('audio/voice.json').then(r => r.json()),
   fetch('audio/voice.mp3').then(r => r.arrayBuffer()),
-]).then(async ([m, a]) => { clip.meta = m; const c = ensureCtx(); if (c) clip.buf = await c.decodeAudioData(a); })
-  .catch(e => console.warn('voice clips', e));
+]).then(([m, a]) => { clip.meta = m; clipRaw = a; if (clip.ctx) decodeClips(); })
+  .catch(e => { clip.err = '音檔下載失敗：' + e.message; });
+
+function decodeClips() {
+  if (clip.buf || decoding || !clipRaw || !clip.ctx) return;
+  decoding = new Promise((ok, bad) => clip.ctx.decodeAudioData(clipRaw.slice(0), ok, bad))
+    .then(b => {
+      clip.buf = b;
+      if (clip.pending && Date.now() - clip.pending.at < 3000) playClips(clip.pending.keys);
+      clip.pending = null;
+    })
+    .catch(e => { clip.err = '音檔解碼失敗：' + (e?.message || e); decoding = null; });
+}
 
 // 必須在點擊當下呼叫，iOS 才允許出聲
 function wakeAudio() {
-  if (settings.engine !== 'clips') return;
+  if (settings.engine !== 'clips' || !AC) return;
   applySession();
-  const c = ensureCtx();
-  if (c && c.state !== 'running') c.resume().catch(() => {});
+  if (!clip.ctx) clip.ctx = new AC();
+  const c = clip.ctx;
+  if (c.state !== 'running') {
+    c.resume().catch(() => {});
+    try { // iOS 解鎖：在點擊當下播一個極短的無聲片段
+      const s = c.createBufferSource(); s.buffer = c.createBuffer(1, 1, 22050); s.connect(c.destination); s.start(0);
+    } catch {}
+  }
+  decodeClips();
 }
+document.addEventListener('touchend', wakeAudio, { passive: true });
+document.addEventListener('click', wakeAudio);
+
 function playClips(keys) {
-  if (!clip.buf) return;
+  if (!clip.buf) { clip.pending = { keys, at: Date.now() }; return; }
   const c = clip.ctx;
   if (c.state !== 'running') c.resume().catch(() => {});
   stopClips();
@@ -556,7 +585,7 @@ function renderSettings() {
     <div class="field"><span class="lbl">語速</span><select class="pick" data-s="rate">${opt([[0.9, '慢'], [1.05, '正常'], [1.2, '快']], settings.rate)}</select></div>`}
     <div class="field"><span class="lbl">換段前倒數<span class="hint">每段結束前唸「3、2、1」</span></span><select class="pick" data-s="countdown">${opt([[0, '關閉'], [3, '3 秒'], [5, '5 秒'], [10, '10 秒']], settings.countdown)}</select></div>
     <div class="field"><span class="lbl">開始前準備</span><select class="pick" data-s="prep">${opt([[0, '不需要'], [5, '5 秒'], [10, '10 秒'], [15, '15 秒']], settings.prep)}</select></div>
-    <div class="field"><span class="lbl">試聽語音</span><button class="btn ghost sm" id="testVoice">播放</button></div>
+    <div class="field"><span class="lbl">試聽語音<span class="hint" id="audioDiag">${audioDiag()}</span></span><button class="btn ghost sm" id="testVoice">播放</button></div>
   </div>
   <div class="card">
     <div class="field"><span class="lbl">計時中螢幕常亮</span>${switchHTML('s.wake', settings.wake)}</div>
@@ -566,7 +595,7 @@ function renderSettings() {
     <div class="field"><span class="lbl">加到主畫面<span class="hint">Safari 點「分享」→「加入主畫面」，就能全螢幕開啟、離線使用。</span></span></div>
     <div class="field"><span class="lbl">使用提醒<span class="hint">訓練時建議讓本頁保持在前景。切到其他 App 或鎖屏時報時可能延遲或漏掉；切回來時倒數會自動校正到正確位置。</span></span></div>
   </div>
-  <p class="note" style="text-align:center">課表與紀錄只存在這支手機的瀏覽器裡。</p>`;
+  <p class="note" style="text-align:center">課表與紀錄只存在這支手機的瀏覽器裡。<br>版本 ${APP_VERSION}</p>`;
 }
 $('#settings').addEventListener('change', e => {
   const t = e.target;
@@ -585,6 +614,7 @@ $('#settings').addEventListener('click', e => {
     wakeAudio();
     cue.seg({ name: '高強度', type: 'hard', sec: 60 });
     if (settings.countdown) [3, 2, 1].forEach((n, i) => setTimeout(() => cue.count(n), 2200 + i * 1000));
+    [300, 1500, 5000].forEach(ms => setTimeout(() => { const d = $('#audioDiag'); if (d) d.textContent = audioDiag(); }, ms));
   }
 });
 
