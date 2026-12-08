@@ -1,0 +1,549 @@
+'use strict';
+
+/* ---------- 工具 ---------- */
+const $ = (s, r = document) => r.querySelector(s);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const uid = () => Math.random().toString(36).slice(2, 10);
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('hiit.' + k); return v ? JSON.parse(v) : d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('hiit.' + k, JSON.stringify(v)); } catch {} },
+};
+const fmt = sec => { sec = Math.max(0, Math.round(sec)); const m = Math.floor(sec / 60), s = sec % 60; return `${m}:${String(s).padStart(2, '0')}`; };
+const sayDur = sec => {
+  sec = Math.round(sec); const m = Math.floor(sec / 60), s = sec % 60;
+  if (!m) return `${s}秒`;
+  return s ? `${m}分${s}秒` : `${m}分鐘`;
+};
+
+const TYPES = {
+  mid:  { label: '中強度', color: 'var(--mid)' },
+  hard: { label: '高強度', color: 'var(--hard)' },
+  rest: { label: '休息',   color: 'var(--rest)' },
+  warm: { label: '暖身',   color: 'var(--warm)' },
+  cool: { label: '緩和',   color: 'var(--cool)' },
+  prep: { label: '準備',   color: 'var(--prep)' },
+};
+
+/* ---------- 資料 ---------- */
+const DEFAULT_SETTINGS = { voice: true, rate: 1.05, countdown: 3, prep: 5, wake: true, bgAudio: false, voiceURI: '' };
+const settings = Object.assign({}, DEFAULT_SETTINGS, store.get('settings', {}));
+const saveSettings = () => store.set('settings', settings);
+
+function defaultWorkout() {
+  return {
+    id: uid(), name: '', mode: 'multi', rounds: 4, skipLastRest: true,
+    simple: { work: 40, rest: 20 },
+    segments: [
+      { name: '中強度', sec: 180, type: 'mid' },
+      { name: '高強度', sec: 60, type: 'hard' },
+      { name: '休息', sec: 120, type: 'rest' },
+    ],
+    warmup: { on: false, sec: 300 },
+    cooldown: { on: false, sec: 300 },
+  };
+}
+let workout = Object.assign(defaultWorkout(), store.get('current', {}));
+const saveCurrent = () => store.set('current', workout);
+let plans = store.get('plans', []);
+const savePlans = () => store.set('plans', plans);
+let history = store.get('history', []);
+const saveHistory = () => store.set('history', history);
+
+/* ---------- 時間軸 ---------- */
+function roundSegments(w) {
+  const list = w.mode === 'simple'
+    ? [{ name: '運動', sec: w.simple.work, type: 'hard' }, { name: '休息', sec: w.simple.rest, type: 'rest' }]
+    : w.segments;
+  return list.filter(s => s.sec > 0);
+}
+function buildTimeline(w, withPrep) {
+  const t = [];
+  if (withPrep && settings.prep > 0) t.push({ name: '準備', sec: settings.prep, type: 'prep', round: 0 });
+  if (w.warmup.on && w.warmup.sec > 0) t.push({ name: '暖身', sec: w.warmup.sec, type: 'warm', round: 0 });
+  const segs = roundSegments(w);
+  for (let r = 1; r <= w.rounds; r++) {
+    let list = segs;
+    if (r === w.rounds && w.skipLastRest) {
+      let end = list.length;
+      while (end > 0 && list[end - 1].type === 'rest') end--;
+      list = list.slice(0, end);
+    }
+    list.forEach((s, i) => t.push({ name: s.name || TYPES[s.type].label, sec: s.sec, type: s.type, round: r, part: i + 1, parts: segs.length }));
+  }
+  if (w.cooldown.on && w.cooldown.sec > 0) t.push({ name: '緩和', sec: w.cooldown.sec, type: 'cool', round: 0 });
+  let acc = 0;
+  t.forEach(s => { s.start = acc; acc += s.sec; });
+  return t;
+}
+const totalSec = t => t.reduce((a, s) => a + s.sec, 0);
+
+/* ---------- 語音 ---------- */
+const synth = window.speechSynthesis;
+let zhVoice = null;
+function pickVoice() {
+  if (!synth) return;
+  const vs = synth.getVoices();
+  zhVoice = vs.find(v => v.voiceURI === settings.voiceURI)
+    || vs.find(v => /zh[-_]TW/i.test(v.lang))
+    || vs.find(v => /zh[-_](HK|Hant)/i.test(v.lang))
+    || vs.find(v => /^zh/i.test(v.lang)) || null;
+  updateVoiceChip();
+}
+if (synth) { pickVoice(); synth.addEventListener?.('voiceschanged', () => { pickVoice(); if (currentTab === 'settings') renderSettings(); }); }
+
+function speak(text, { interrupt = true } = {}) {
+  if (!settings.voice || !synth) return;
+  if (interrupt && (synth.speaking || synth.pending)) synth.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = zhVoice?.lang || 'zh-TW';
+  if (zhVoice) u.voice = zhVoice;
+  u.rate = settings.rate;
+  u.volume = 1;
+  synth.speak(u);
+}
+function updateVoiceChip() {
+  const el = $('#voiceState'); if (!el) return;
+  el.textContent = !synth ? '此瀏覽器不支援語音' : settings.voice ? '語音開' : '語音關';
+}
+
+/* ---------- 螢幕常亮 / 背景音軌 ---------- */
+let wakeLock = null;
+async function lockScreen() {
+  if (!settings.wake || !('wakeLock' in navigator) || wakeLock) return;
+  try { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.addEventListener('release', () => { wakeLock = null; }); } catch {}
+}
+function unlockScreen() { try { wakeLock?.release(); } catch {} wakeLock = null; }
+
+let bgAudio = null;
+function silentWavURL() {
+  const rate = 8000, n = rate; // 1 秒靜音
+  const buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+  const w = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  w(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); w(8, 'WAVE'); w(12, 'fmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  w(36, 'data'); v.setUint32(40, n * 2, true);
+  return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+}
+function startBgAudio() {
+  if (!settings.bgAudio) return;
+  if (!bgAudio) { bgAudio = new Audio(silentWavURL()); bgAudio.loop = true; bgAudio.setAttribute('playsinline', ''); }
+  bgAudio.play().catch(() => {});
+  if ('mediaSession' in navigator) {
+    navigator.mediaSession.metadata = new MediaMetadata({ title: '間歇計時', artist: workout.name || '訓練中' });
+  }
+}
+function stopBgAudio() { bgAudio?.pause(); }
+
+/* ---------- 計時引擎（以絕對時間計算，切回時自動校正） ---------- */
+const run = { tl: null, total: 0, startAt: 0, offset: 0, running: false, active: false, done: false, lastIdx: -1, lastCount: null, lastTick: 0, timer: null };
+
+const elapsedMs = () => run.running ? Date.now() - run.startAt : run.offset;
+function locate(ms) {
+  const s = ms / 1000;
+  for (let i = 0; i < run.tl.length; i++) {
+    const seg = run.tl[i];
+    if (s < seg.start + seg.sec) return { idx: i, seg, remain: seg.start + seg.sec - s, inSeg: s - seg.start };
+  }
+  const last = run.tl.length - 1;
+  return { idx: last, seg: run.tl[last], remain: 0, inSeg: run.tl[last].sec };
+}
+
+function announce(seg) {
+  if (seg.type === 'prep') speak('準備');
+  else speak(`${seg.name}，${sayDur(seg.sec)}`);
+}
+
+function startWorkout() {
+  const tl = buildTimeline(workout, true);
+  if (!tl.length || totalSec(tl) <= 0) { alert('請先設定至少一段大於 0 秒的時間'); return; }
+  run.tl = tl; run.total = totalSec(tl);
+  run.offset = 0; run.startAt = Date.now(); run.running = true; run.active = true; run.done = false;
+  run.lastIdx = 0; run.lastCount = null; run.lastTick = Date.now();
+  announce(tl[0]); // 在點擊當下說話，解鎖 iOS 語音
+  startBgAudio(); lockScreen();
+  document.body.classList.add('running');
+  $('#idle').hidden = true; $('#run').hidden = false; $('#runBanner').hidden = true;
+  startTicker(); renderRun();
+}
+
+function startTicker() { clearInterval(run.timer); run.timer = setInterval(tick, 200); }
+function stopTicker() { clearInterval(run.timer); run.timer = null; }
+
+function tick() {
+  if (!run.active || run.done) return;
+  const now = Date.now();
+  const jumped = run.running && now - run.lastTick > 2500; // 從背景／鎖屏回來
+  run.lastTick = now;
+  const ms = elapsedMs();
+  if (ms >= run.total * 1000) { finish(true); return; }
+  const { idx, seg, remain, inSeg } = locate(ms);
+
+  if (idx !== run.lastIdx) {
+    run.lastIdx = idx; run.lastCount = null;
+    if (jumped) {
+      speak(`${seg.name}，剩${sayDur(Math.ceil(remain))}`);
+      showBanner(`已校正：目前是「${seg.name}」`);
+    } else announce(seg);
+  } else if (jumped) {
+    showBanner('已校正時間');
+  }
+
+  const n = Math.ceil(remain);
+  if (run.running && !jumped && settings.countdown > 0 && n <= settings.countdown && n >= 1
+      && n !== run.lastCount && inSeg > 1.2) {
+    run.lastCount = n;
+    speak(String(n));
+  }
+  renderRun();
+}
+
+let bannerTimer = null;
+function showBanner(text) {
+  const b = $('#runBanner'); b.textContent = text; b.hidden = false;
+  clearTimeout(bannerTimer); bannerTimer = setTimeout(() => { b.hidden = true; }, 4000);
+}
+
+function pauseResume() {
+  if (!run.active || run.done) return;
+  if (run.running) {
+    run.offset = elapsedMs(); run.running = false;
+    synth?.cancel(); stopBgAudio(); unlockScreen();
+    speak('暫停');
+  } else {
+    run.startAt = Date.now() - run.offset; run.running = true; run.lastTick = Date.now();
+    const { seg, remain } = locate(run.offset);
+    speak(`繼續，${seg.name}，剩${sayDur(Math.ceil(remain))}`);
+    startBgAudio(); lockScreen();
+  }
+  renderRun();
+}
+
+function jump(dir) {
+  if (!run.active || run.done) return;
+  const ms = elapsedMs();
+  const { idx, seg, inSeg } = locate(ms);
+  let target;
+  if (dir > 0) {
+    if (idx >= run.tl.length - 1) { finish(true); return; }
+    target = run.tl[idx + 1].start;
+  } else {
+    target = inSeg > 2 || idx === 0 ? seg.start : run.tl[idx - 1].start;
+  }
+  run.offset = target * 1000 + 1;
+  if (run.running) run.startAt = Date.now() - run.offset;
+  run.lastTick = Date.now();
+  const n = locate(run.offset);
+  run.lastIdx = n.idx; run.lastCount = null;
+  announce(n.seg);
+  renderRun();
+}
+
+function finish(completed) {
+  const ms = Math.min(elapsedMs(), run.total * 1000);
+  stopTicker(); synth?.cancel();
+  run.running = false; run.done = true; run.offset = ms;
+  const workSec = Math.round(ms / 1000) - (run.tl[0]?.type === 'prep' ? Math.min(run.tl[0].sec, Math.round(ms / 1000)) : 0);
+  if (completed || workSec >= 30) {
+    history.unshift({ id: uid(), at: Date.now(), name: workout.name || summaryName(workout), sec: workSec, completed });
+    history = history.slice(0, 500); saveHistory();
+  }
+  if (completed) speak('訓練完成', { interrupt: false });
+  stopBgAudio(); unlockScreen();
+  renderRun();
+}
+
+function closeRun() {
+  if (run.active && !run.done) {
+    if (!confirm('要結束這次訓練嗎？')) return;
+    finish(false);
+  }
+  run.active = false; run.done = false; stopTicker();
+  document.body.classList.remove('running');
+  $('#run').hidden = true; $('#idle').hidden = false;
+  renderIdle();
+}
+
+function renderRun() {
+  const el = $('#run');
+  if (run.done) {
+    el.style.setProperty('--seg', 'var(--warm)');
+    el.className = 'done';
+    $('#runName').textContent = '訓練完成';
+    $('#runClock').textContent = fmt(history[0]?.sec ?? run.offset / 1000);
+    $('#runBarFill').style.width = '100%';
+    $('#runNext').textContent = '做得好！';
+    $('#runRound').textContent = workout.name || '';
+    $('#runTotal').textContent = '';
+    $('#btnPause').textContent = '返回';
+    $('#runBanner').hidden = true;
+    return;
+  }
+  const ms = elapsedMs();
+  const { idx, seg, remain } = locate(ms);
+  el.style.setProperty('--seg', TYPES[seg.type].color);
+  el.className = run.running ? '' : 'paused';
+  $('#runName').textContent = run.running ? seg.name : `${seg.name}（暫停）`;
+  $('#runClock').textContent = fmt(Math.ceil(remain));
+  $('#runBarFill').style.width = `${clamp((1 - remain / seg.sec) * 100, 0, 100)}%`;
+  const nx = run.tl[idx + 1];
+  $('#runNext').textContent = nx ? `下一段：${nx.name} ${fmt(nx.sec)}` : '最後一段';
+  $('#runRound').textContent = seg.round ? `第 ${seg.round} / ${workout.rounds} 組 · ${seg.part}/${seg.parts} 段` : seg.name;
+  $('#runTotal').textContent = `剩 ${fmt(Math.ceil(run.total - ms / 1000))}`;
+  $('#btnPause').textContent = run.running ? '暫停' : '繼續';
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && run.active && !run.done) {
+    tick();
+    if (run.running) lockScreen();
+  }
+});
+
+/* ---------- 編輯器 ---------- */
+function summaryName(w) {
+  const segs = roundSegments(w);
+  return `${segs.map(s => `${s.name || TYPES[s.type].label}${fmt(s.sec)}`).join('→')} ×${w.rounds}`;
+}
+
+const durHTML = (key, sec) => {
+  const m = Math.floor(sec / 60), s = sec % 60;
+  return `<span class="dur"><input type="number" inputmode="numeric" min="0" max="99" data-dur="${key}" data-part="m" value="${m}">分<input type="number" inputmode="numeric" min="0" max="59" data-dur="${key}" data-part="s" value="${s}">秒</span>`;
+};
+const switchHTML = (key, on) => `<label class="switch"><input type="checkbox" data-toggle="${key}" ${on ? 'checked' : ''}><span></span></label>`;
+
+function renderIdle() {
+  document.querySelectorAll('.seg-switch button').forEach(b => b.classList.toggle('on', b.dataset.mode === workout.mode));
+  const w = workout;
+  let h = `<div class="card">
+    <div class="field"><span class="lbl">組數</span>
+      <span class="stepper"><button data-act="rounds-">−</button><input type="number" inputmode="numeric" data-k="rounds" value="${w.rounds}"><button data-act="rounds+">＋</button></span></div>
+    <div class="field"><span class="lbl">最後一組不休息<span class="hint">最後一組跑完運動段就結束（跳過結尾的休息段）</span></span>${switchHTML('skipLastRest', w.skipLastRest)}</div>
+  </div>`;
+
+  if (w.mode === 'simple') {
+    h += `<div class="card">
+      <div class="field"><span class="lbl" style="color:var(--hard);font-weight:700">運動</span>${durHTML('simple.work', w.simple.work)}</div>
+      <div class="field"><span class="lbl" style="color:var(--rest);font-weight:700">休息</span>${durHTML('simple.rest', w.simple.rest)}</div>
+    </div>`;
+  } else {
+    h += `<p class="note">每一組依序跑完下面所有段落，每段開始時會語音報出名稱與時間。</p>`;
+    w.segments.forEach((s, i) => {
+      h += `<div class="seg" data-i="${i}">
+        <div class="stripe" style="background:${TYPES[s.type].color}"></div>
+        <div class="body">
+          <input class="name" data-seg="name" value="${esc(s.name)}" placeholder="${TYPES[s.type].label}" maxlength="20">
+          <div class="line2">
+            ${durHTML('seg.' + i, s.sec)}
+            <span class="types">${['mid', 'hard', 'rest'].map(t => `<button data-type="${t}" class="${s.type === t ? 'on' : ''}" style="${s.type === t ? `background:${TYPES[t].color}` : ''}">${TYPES[t].label}</button>`).join('')}</span>
+          </div>
+        </div>
+        <div class="tools">
+          <button data-act="up" aria-label="上移">▲</button>
+          <button data-act="down" aria-label="下移">▼</button>
+          <button data-act="del" aria-label="刪除">✕</button>
+        </div>
+      </div>`;
+    });
+    h += `<button class="add" data-act="add">＋ 新增段落</button>`;
+  }
+
+  h += `<div class="card">
+    <div class="field"><span class="lbl">暖身<span class="hint">第一組前跑一次</span></span>${w.warmup.on ? durHTML('warmup', w.warmup.sec) : ''}${switchHTML('warmup', w.warmup.on)}</div>
+    <div class="field"><span class="lbl">緩和<span class="hint">全部組數完成後跑一次</span></span>${w.cooldown.on ? durHTML('cooldown', w.cooldown.sec) : ''}${switchHTML('cooldown', w.cooldown.on)}</div>
+  </div>`;
+  $('#editor').innerHTML = h;
+  renderHero();
+  updateVoiceChip();
+}
+
+function renderHero() {
+  const tl = buildTimeline(workout, false);
+  const tot = totalSec(tl);
+  $('#totalTime').textContent = fmt(tot);
+  $('#heroBars').innerHTML = tl.map(s => `<i style="flex:${s.sec};height:${s.type === 'hard' ? 100 : s.type === 'mid' ? 70 : s.type === 'rest' ? 35 : 50}%;background:${TYPES[s.type].color}"></i>`).join('');
+}
+
+function setDur(key, sec) {
+  sec = clamp(sec, 0, 99 * 60 + 59);
+  if (key === 'simple.work') workout.simple.work = sec;
+  else if (key === 'simple.rest') workout.simple.rest = sec;
+  else if (key === 'warmup') workout.warmup.sec = sec;
+  else if (key === 'cooldown') workout.cooldown.sec = sec;
+  else if (key.startsWith('seg.')) workout.segments[+key.slice(4)].sec = sec;
+}
+
+const editor = $('#editor');
+editor.addEventListener('change', e => {
+  const t = e.target;
+  if (t.dataset.dur) {
+    const box = t.closest('.dur');
+    const m = parseInt(box.querySelector('[data-part=m]').value, 10) || 0;
+    const s = parseInt(box.querySelector('[data-part=s]').value, 10) || 0;
+    setDur(t.dataset.dur, m * 60 + s);
+    saveCurrent(); renderIdle(); return;
+  }
+  if (t.dataset.k === 'rounds') { workout.rounds = clamp(parseInt(t.value, 10) || 1, 1, 99); saveCurrent(); renderIdle(); return; }
+  if (t.dataset.toggle) {
+    const k = t.dataset.toggle;
+    if (k === 'skipLastRest') workout.skipLastRest = t.checked;
+    else workout[k].on = t.checked;
+    saveCurrent(); renderIdle();
+  }
+});
+editor.addEventListener('input', e => {
+  const t = e.target;
+  if (t.dataset.seg === 'name') {
+    workout.segments[+t.closest('.seg').dataset.i].name = t.value.trim();
+    saveCurrent(); renderHero();
+  }
+});
+editor.addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  const segEl = b.closest('.seg'); const i = segEl ? +segEl.dataset.i : -1;
+  const segs = workout.segments;
+  if (b.dataset.type) {
+    const s = segs[i], old = s.type; s.type = b.dataset.type;
+    if (!s.name || s.name === TYPES[old].label) s.name = TYPES[s.type].label;
+  } else switch (b.dataset.act) {
+    case 'rounds-': workout.rounds = clamp(workout.rounds - 1, 1, 99); break;
+    case 'rounds+': workout.rounds = clamp(workout.rounds + 1, 1, 99); break;
+    case 'up': if (i > 0) [segs[i - 1], segs[i]] = [segs[i], segs[i - 1]]; break;
+    case 'down': if (i < segs.length - 1) [segs[i + 1], segs[i]] = [segs[i], segs[i + 1]]; break;
+    case 'del': if (segs.length > 1) segs.splice(i, 1); break;
+    case 'add': segs.push({ name: '高強度', sec: 60, type: 'hard' }); break;
+    default: return;
+  }
+  saveCurrent(); renderIdle();
+});
+editor.addEventListener('focusin', e => { if (e.target.matches('.dur input, .stepper input')) e.target.select(); });
+
+document.querySelectorAll('.seg-switch button').forEach(b => b.addEventListener('click', () => {
+  workout.mode = b.dataset.mode; saveCurrent(); renderIdle();
+}));
+
+$('#btnStart').addEventListener('click', startWorkout);
+$('#btnPause').addEventListener('click', () => run.done ? closeRun() : pauseResume());
+$('#btnPrev').addEventListener('click', () => jump(-1));
+$('#btnNext').addEventListener('click', () => jump(1));
+$('#btnStop').addEventListener('click', closeRun);
+$('#btnSave').addEventListener('click', () => {
+  const name = prompt('課表名稱', workout.name || summaryName(workout));
+  if (name === null) return;
+  workout.name = name.trim() || summaryName(workout);
+  const copy = JSON.parse(JSON.stringify(workout));
+  const idx = plans.findIndex(p => p.id === workout.id);
+  if (idx >= 0 && confirm(`「${plans[idx].name}」已存在，要覆蓋嗎？（取消＝另存新課表）`)) plans[idx] = copy;
+  else { copy.id = workout.id = uid(); plans.unshift(copy); }
+  savePlans(); saveCurrent();
+  alert(`已儲存「${workout.name}」`);
+});
+
+/* ---------- 課表 ---------- */
+function renderPlans() {
+  if (!plans.length) { $('#plans').innerHTML = `<div class="empty">還沒有儲存的課表<br>在「計時」頁設定好後按「儲存課表」</div>`; return; }
+  $('#plans').innerHTML = plans.map((p, i) => `<div class="card plan" data-i="${i}">
+    <div class="info"><div class="title">${esc(p.name)}</div>
+      <div class="meta">${p.mode === 'simple' ? '運動＋休息' : '多段'} · ${p.rounds} 組 · ${fmt(totalSec(buildTimeline(p, false)))}</div></div>
+    <div class="acts">
+      <button class="btn primary sm" data-act="load">載入</button>
+      <button class="btn ghost sm" data-act="rename">改名</button>
+      <button class="btn ghost sm danger" data-act="del">刪除</button>
+    </div></div>`).join('');
+}
+$('#plans').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  const i = +b.closest('.plan').dataset.i, p = plans[i];
+  if (b.dataset.act === 'load') {
+    workout = Object.assign(defaultWorkout(), JSON.parse(JSON.stringify(p)));
+    saveCurrent(); showTab('timer');
+  } else if (b.dataset.act === 'rename') {
+    const n = prompt('新名稱', p.name); if (n && n.trim()) { p.name = n.trim(); if (workout.id === p.id) { workout.name = p.name; saveCurrent(); } savePlans(); renderPlans(); }
+  } else if (b.dataset.act === 'del') {
+    if (confirm(`刪除「${p.name}」？`)) { plans.splice(i, 1); savePlans(); renderPlans(); }
+  }
+});
+
+/* ---------- 紀錄 ---------- */
+function renderLog() {
+  const now = new Date();
+  const weekStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - ((now.getDay() + 6) % 7)).getTime();
+  const week = history.filter(h => h.at >= weekStart);
+  const stats = `<div class="stats">
+    <div><b>${week.length}</b><small>本週次數</small></div>
+    <div><b>${Math.round(week.reduce((a, h) => a + h.sec, 0) / 60)}</b><small>本週分鐘</small></div>
+    <div><b>${history.length}</b><small>累計次數</small></div></div>`;
+  if (!history.length) { $('#log').innerHTML = stats + `<div class="empty">完成一次訓練後會出現在這裡</div>`; return; }
+  let h = stats, lastDay = '';
+  for (const e of history) {
+    const d = new Date(e.at);
+    const day = d.toLocaleDateString('zh-TW', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'short' });
+    if (day !== lastDay) { h += `<div class="day">${day}</div>`; lastDay = day; }
+    h += `<div class="card entry"><div><div>${esc(e.name)}</div><span class="tag ${e.completed ? 'ok' : ''}">${e.completed ? '完成' : '中途結束'}</span></div>
+      <div class="r"><div>${fmt(e.sec)}</div><small style="color:var(--dim)">${d.toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit' })}</small></div></div>`;
+  }
+  h += `<button class="btn ghost sm danger" id="clearLog" style="margin-top:14px">清除全部紀錄</button>`;
+  $('#log').innerHTML = h;
+  $('#clearLog').onclick = () => { if (confirm('確定清除全部訓練紀錄？無法復原。')) { history = []; saveHistory(); renderLog(); } };
+}
+
+/* ---------- 設定 ---------- */
+function renderSettings() {
+  const voices = synth ? synth.getVoices().filter(v => /^zh/i.test(v.lang)) : [];
+  const opt = (arr, cur) => arr.map(([v, l]) => `<option value="${v}" ${String(v) === String(cur) ? 'selected' : ''}>${l}</option>`).join('');
+  $('#settings').innerHTML = `
+  <div class="card">
+    <div class="field"><span class="lbl">語音播報</span>${switchHTML('s.voice', settings.voice)}</div>
+    <div class="field"><span class="lbl">中文語音</span><select class="pick" data-s="voiceURI">${opt([['', '自動（台灣中文優先）'], ...voices.map(v => [v.voiceURI, `${v.name}（${v.lang}）`])], settings.voiceURI)}</select></div>
+    <div class="field"><span class="lbl">語速</span><select class="pick" data-s="rate">${opt([[0.9, '慢'], [1.05, '正常'], [1.2, '快']], settings.rate)}</select></div>
+    <div class="field"><span class="lbl">換段前倒數<span class="hint">每段結束前唸「3、2、1」</span></span><select class="pick" data-s="countdown">${opt([[0, '關閉'], [3, '3 秒'], [5, '5 秒'], [10, '10 秒']], settings.countdown)}</select></div>
+    <div class="field"><span class="lbl">開始前準備</span><select class="pick" data-s="prep">${opt([[0, '不需要'], [5, '5 秒'], [10, '10 秒'], [15, '15 秒']], settings.prep)}</select></div>
+    <div class="field"><span class="lbl">試聽語音</span><button class="btn ghost sm" id="testVoice">播放</button></div>
+  </div>
+  <div class="card">
+    <div class="field"><span class="lbl">計時中螢幕常亮</span>${switchHTML('s.wake', settings.wake)}</div>
+    <div class="field"><span class="lbl">鎖屏報時（實驗）<span class="hint">播放靜音音軌讓網頁在鎖屏時繼續跑。可能會讓 Spotify 暫停，請實測。</span></span>${switchHTML('s.bgAudio', settings.bgAudio)}</div>
+  </div>
+  <div class="card">
+    <div class="field"><span class="lbl">加到主畫面<span class="hint">Safari 點「分享」→「加入主畫面」，就能全螢幕開啟、離線使用。</span></span></div>
+    <div class="field"><span class="lbl">使用提醒<span class="hint">訓練時建議讓本頁保持在前景。切到其他 App 或鎖屏時報時可能延遲或漏掉；切回來時倒數會自動校正到正確位置。</span></span></div>
+  </div>
+  <p class="note" style="text-align:center">課表與紀錄只存在這支手機的瀏覽器裡。</p>`;
+}
+$('#settings').addEventListener('change', e => {
+  const t = e.target;
+  if (t.dataset.toggle?.startsWith('s.')) settings[t.dataset.toggle.slice(2)] = t.checked;
+  else if (t.dataset.s) {
+    const k = t.dataset.s; settings[k] = k === 'voiceURI' ? t.value : Number(t.value);
+    if (k === 'voiceURI') pickVoice();
+  }
+  saveSettings(); updateVoiceChip();
+});
+$('#settings').addEventListener('click', e => {
+  if (e.target.id === 'testVoice') {
+    if (!settings.voice) { alert('請先開啟語音播報'); return; }
+    speak('高強度，1分鐘');
+    if (settings.countdown) setTimeout(() => speak('3'), 2200), setTimeout(() => speak('2'), 3200), setTimeout(() => speak('1'), 4200);
+  }
+});
+
+/* ---------- 分頁 ---------- */
+let currentTab = 'timer';
+function showTab(name) {
+  currentTab = name;
+  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('on', t.id === 'tab-' + name));
+  document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === name));
+  if (name === 'timer') renderIdle();
+  if (name === 'plans') renderPlans();
+  if (name === 'log') renderLog();
+  if (name === 'settings') renderSettings();
+  window.scrollTo(0, 0);
+}
+document.querySelectorAll('#tabs button').forEach(b => b.addEventListener('click', () => showTab(b.dataset.tab)));
+
+renderIdle();
+
+if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+}

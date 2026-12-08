@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#0c0c0d">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="間歇計時">
+<title>間歇計時</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main id="app">
+
+  <!-- 計時 -->
+  <section id="tab-timer" class="tab on">
+    <div id="idle">
+      <header class="top">
+        <h1>間歇計時</h1>
+        <span id="voiceState" class="chip"></span>
+      </header>
+
+      <div class="hero">
+        <div class="hero-total"><span id="totalTime">0:00</span><small>總時間</small></div>
+        <div id="heroBars" class="hero-bars" aria-hidden="true"></div>
+        <button id="btnStart" class="btn primary big">開始</button>
+      </div>
+
+      <div class="row-head">
+        <h2>訓練設定</h2>
+        <button id="btnSave" class="btn ghost sm">儲存課表</button>
+      </div>
+
+      <div class="seg-switch" role="tablist">
+        <button data-mode="simple">運動＋休息</button>
+        <button data-mode="multi">多段模式</button>
+      </div>
+
+      <div id="editor"></div>
+    </div>
+
+    <div id="run" hidden>
+      <div class="run-top">
+        <span id="runRound"></span>
+        <span id="runTotal"></span>
+      </div>
+      <div class="run-main">
+        <div id="runName" class="run-name"></div>
+        <div id="runClock" class="run-clock">0:00</div>
+        <div class="run-bar"><i id="runBarFill"></i></div>
+        <div id="runNext" class="run-next"></div>
+      </div>
+      <div id="runBanner" class="run-banner" hidden></div>
+      <div class="run-ctrl">
+        <button id="btnPrev" class="btn round" aria-label="回到本段開頭">⏮</button>
+        <button id="btnPause" class="btn primary big">暫停</button>
+        <button id="btnNext" class="btn round" aria-label="跳到下一段">⏭</button>
+      </div>
+      <button id="btnStop" class="btn ghost stop">結束訓練</button>
+    </div>
+  </section>
+
+  <!-- 課表 -->
+  <section id="tab-plans" class="tab">
+    <header class="top"><h1>我的課表</h1></header>
+    <div id="plans"></div>
+  </section>
+
+  <!-- 紀錄 -->
+  <section id="tab-log" class="tab">
+    <header class="top"><h1>訓練紀錄</h1></header>
+    <div id="log"></div>
+  </section>
+
+  <!-- 設定 -->
+  <section id="tab-settings" class="tab">
+    <header class="top"><h1>設定</h1></header>
+    <div id="settings"></div>
+  </section>
+</main>
+
+<nav id="tabs">
+  <button data-tab="timer" class="on"><svg viewBox="0 0 24 24"><circle cx="12" cy="13" r="8"/><path d="M12 13V9M9 2h6"/></svg>計時</button>
+  <button data-tab="plans"><svg viewBox="0 0 24 24"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></svg>課表</button>
+  <button data-tab="log"><svg viewBox="0 0 24 24"><path d="M5 20V12M12 20V5M19 20v-9"/></svg>紀錄</button>
+  <button data-tab="settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/></svg>設定</button>
+</nav>
+
+<script src="app.js"></script>
+</body>
+</html>
