@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '1.6'; // 每次更新都要改，畫面上會顯示
+const APP_VERSION = '1.7'; // 每次更新都要改，畫面上會顯示
 
 /* ---------- 工具 ---------- */
 const $ = (s, r = document) => r.querySelector(s);
@@ -373,8 +373,8 @@ function renderRun() {
     el.className = 'done';
     $('#runName').textContent = '訓練完成';
     $('#runClock').textContent = fmt(history[0]?.sec ?? run.offset / 1000);
-    $('#runBarFill').style.width = '100%';
-    $('#runNext').textContent = '做得好！';
+    $('#runBarFill').style.transform = 'scaleX(1)';
+    $('#runNext').textContent = `${workout.rounds} 組完成`;
     $('#runRound').textContent = workout.name || '';
     $('#runTotal').textContent = '';
     $('#btnPause').textContent = '返回';
@@ -391,7 +391,7 @@ function renderRun() {
   if (strip[idx]) strip[idx].style.setProperty('--p', `${clamp((1 - remain / seg.sec) * 100, 0, 100)}%`);
   $('#runName').textContent = run.running ? seg.name : `${seg.name}（暫停）`;
   $('#runClock').textContent = fmt(Math.ceil(remain));
-  $('#runBarFill').style.width = `${clamp((1 - remain / seg.sec) * 100, 0, 100)}%`;
+  $('#runBarFill').style.transform = `scaleX(${clamp(1 - remain / seg.sec, 0, 1)})`;
   const nx = run.tl[idx + 1];
   $('#runNext').textContent = nx ? `下一段：${nx.name} ${fmt(nx.sec)}` : '最後一段';
   $('#runRound').textContent = seg.round ? `第 ${seg.round} / ${workout.rounds} 組 · ${seg.part}/${seg.parts} 段` : seg.name;
@@ -465,11 +465,15 @@ function renderIdle() {
   updateVoiceChip();
 }
 
+// 訓練形狀：高度代表強度，寬度代表時間
+const SHAPE_H = { hard: 100, mid: 70, warm: 50, cool: 50, rest: 30, prep: 30 };
+const shapeHTML = tl => tl.map(s => `<i style="flex:${s.sec};height:${SHAPE_H[s.type]}%;background:${TYPES[s.type].color}"></i>`).join('');
+
 function renderHero() {
   const tl = buildTimeline(workout, false);
   const tot = totalSec(tl);
   $('#totalTime').textContent = fmt(tot);
-  $('#heroBars').innerHTML = tl.map(s => `<i style="flex:${s.sec};height:${s.type === 'hard' ? 100 : s.type === 'mid' ? 70 : s.type === 'rest' ? 35 : 50}%;background:${TYPES[s.type].color}"></i>`).join('');
+  $('#heroBars').innerHTML = shapeHTML(tl);
 }
 
 function setDur(key, sec) {
@@ -550,14 +554,17 @@ $('#btnSave').addEventListener('click', () => {
 /* ---------- 課表 ---------- */
 function renderPlans() {
   if (!plans.length) { $('#plans').innerHTML = `<div class="empty">還沒有儲存的課表<br>在「計時」頁設定好後按「儲存課表」</div>`; return; }
-  $('#plans').innerHTML = plans.map((p, i) => `<div class="card plan" data-i="${i}">
-    <div class="info"><div class="title">${esc(p.name)}</div>
-      <div class="meta">${p.mode === 'simple' ? '運動＋休息' : '多段'} · ${p.rounds} 組 · ${fmt(totalSec(buildTimeline(p, false)))}</div></div>
+  $('#plans').innerHTML = plans.map((p, i) => {
+    const tl = buildTimeline(p, false);
+    return `<div class="card plan" data-i="${i}">
+    <div class="head"><div class="title">${esc(p.name)}</div><div class="meta">${p.rounds} 組・${fmt(totalSec(tl))}</div></div>
+    <div class="shape sm" aria-hidden="true">${shapeHTML(tl)}</div>
     <div class="acts">
-      <button class="btn primary sm" data-act="load">載入</button>
       <button class="btn ghost sm" data-act="rename">改名</button>
       <button class="btn ghost sm danger" data-act="del">刪除</button>
-    </div></div>`).join('');
+      <button class="btn primary sm" data-act="load">載入</button>
+    </div></div>`;
+  }).join('');
 }
 $('#plans').addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b) return;
@@ -588,9 +595,9 @@ function renderLog() {
     const day = d.toLocaleDateString('zh-TW', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'short' });
     if (day !== lastDay) { h += `<div class="day">${day}</div>`; lastDay = day; }
     h += `<div class="card entry"><div><div>${esc(e.name)}</div><span class="tag ${e.completed ? 'ok' : ''}">${e.completed ? '完成' : '中途結束'}</span></div>
-      <div class="r"><div>${fmt(e.sec)}</div><small style="color:var(--dim)">${d.toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit' })}</small></div></div>`;
+      <div class="r"><div>${fmt(e.sec)}</div><span class="when">${d.toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit' })}</span></div></div>`;
   }
-  h += `<button class="btn ghost sm danger" id="clearLog" style="margin-top:14px">清除全部紀錄</button>`;
+  h += `<button class="btn ghost sm danger" id="clearLog" style="margin-top:16px">清除全部紀錄</button>`;
   $('#log').innerHTML = h;
   $('#clearLog').onclick = () => { if (confirm('確定清除全部訓練紀錄？無法復原。')) { history = []; saveHistory(); renderLog(); } };
 }
@@ -602,9 +609,9 @@ function renderSettings() {
   $('#settings').innerHTML = `
   <div class="card">
     <div class="field"><span class="lbl">語音播報</span>${switchHTML('s.voice', settings.voice)}</div>
-    <div class="field"><span class="lbl">語音來源<span class="hint">${settings.engine === 'clips' ? '可邊聽 Spotify 邊報時。自訂段名會唸成它的類型（中強度／高強度／休息）。' : '可唸出自訂段名，但在 iPhone 上會讓 Spotify 暫停。'}</span></span><select class="pick" data-s="engine">${opt([['clips', '預錄語音'], ['speech', '系統語音']], settings.engine)}</select></div>
+    <div class="field"><span class="lbl">語音來源<span class="hint">${settings.engine === 'clips' ? '可邊聽 Spotify 邊報時。自訂段名會唸成它的類型（中強度／高強度／休息）。' : '可唸出自訂段名，但在 iPhone 上會讓 Spotify 暫停'}</span></span><select class="pick" data-s="engine">${opt([['clips', '預錄語音'], ['speech', '系統語音']], settings.engine)}</select></div>
     ${settings.engine === 'clips' ? `
-    <div class="field"><span class="lbl">背景音樂<span class="hint">${settings.duck ? '說話時音樂自動變小聲，說完恢復。' : '音樂音量不變；手機開靜音撥桿時會聽不到提示。'}</span></span><select class="pick" data-s="duck">${opt([[1, '說話時壓低'], [0, '不壓低']], settings.duck ? 1 : 0)}</select></div>` : `
+    <div class="field"><span class="lbl">背景音樂<span class="hint">${settings.duck ? '說話時音樂自動變小聲，說完恢復' : '音樂音量不變；手機開靜音撥桿時會聽不到提示'}</span></span><select class="pick" data-s="duck">${opt([[1, '說話時壓低'], [0, '不壓低']], settings.duck ? 1 : 0)}</select></div>` : `
     <div class="field"><span class="lbl">中文語音</span><select class="pick" data-s="voiceURI">${opt([['', '自動（台灣中文優先）'], ...voices.map(v => [v.voiceURI, `${v.name}（${v.lang}）`])], settings.voiceURI)}</select></div>
     <div class="field"><span class="lbl">語速</span><select class="pick" data-s="rate">${opt([[0.9, '慢'], [1.05, '正常'], [1.2, '快']], settings.rate)}</select></div>`}
     <div class="field"><span class="lbl">換段前倒數<span class="hint">每段結束前唸「3、2、1」</span></span><select class="pick" data-s="countdown">${opt([[0, '關閉'], [3, '3 秒'], [5, '5 秒'], [10, '10 秒']], settings.countdown)}</select></div>
@@ -612,11 +619,11 @@ function renderSettings() {
     <div class="field"><span class="lbl">試聽語音<span class="hint" id="audioDiag">${audioDiag()}</span></span><button class="btn ghost sm" id="testVoice">播放</button></div>
   </div>
   <div class="card">
-    <div class="field"><span class="lbl">計時中螢幕常亮<span class="hint">${{ video: '用無聲影片保持螢幕亮著，不影響音樂。', api: '系統方式最穩定，但在 iPhone 上報時會讓 Spotify 暫停。', off: '可改到 iPhone 設定 →「螢幕顯示與亮度」→「自動鎖定」設為「永不」。' }[settings.wakeMode]}</span></span><select class="pick" data-s="wakeMode">${opt([['video', '無聲影片'], ['api', '系統方式'], ['off', '關閉']], settings.wakeMode)}</select></div>
+    <div class="field"><span class="lbl">計時中螢幕常亮<span class="hint">${{ video: '用無聲影片保持螢幕亮著，不影響音樂', api: '系統方式最穩定，但在 iPhone 上報時會讓 Spotify 暫停', off: '可改到 iPhone 設定 →「螢幕顯示與亮度」→「自動鎖定」設為「永不」' }[settings.wakeMode]}</span></span><select class="pick" data-s="wakeMode">${opt([['video', '無聲影片'], ['api', '系統方式'], ['off', '關閉']], settings.wakeMode)}</select></div>
     <div class="field"><span class="lbl">鎖屏報時（實驗）<span class="hint">鎖屏時也盡量繼續報時，但會讓 Spotify 暫停。在 iPhone 網頁上「鎖屏報時」和「邊聽音樂」只能選一個。</span></span>${switchHTML('s.bgAudio', settings.bgAudio)}</div>
   </div>
   <div class="card">
-    <div class="field"><span class="lbl">加到主畫面<span class="hint">Safari 點「分享」→「加入主畫面」，就能全螢幕開啟、離線使用。</span></span></div>
+    <div class="field"><span class="lbl">加到主畫面<span class="hint">Safari 點「分享」→「加入主畫面」，就能全螢幕開啟、離線使用</span></span></div>
     <div class="field"><span class="lbl">使用提醒<span class="hint">訓練時建議讓本頁保持在前景。切到其他 App 或鎖屏時報時可能延遲或漏掉；切回來時倒數會自動校正到正確位置。</span></span></div>
   </div>
   <p class="note" style="text-align:center">課表與紀錄只存在這支手機的瀏覽器裡。<br>版本 ${APP_VERSION}</p>`;
