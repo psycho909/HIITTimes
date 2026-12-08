@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '1.4'; // 每次更新都要改，畫面上會顯示
+const APP_VERSION = '1.5'; // 每次更新都要改，畫面上會顯示
 
 /* ---------- 工具 ---------- */
 const $ = (s, r = document) => r.querySelector(s);
@@ -263,6 +263,7 @@ function startWorkout() {
   startBgAudio(); lockScreen();
   document.body.classList.add('running');
   $('#idle').hidden = true; $('#run').hidden = false; $('#runBanner').hidden = true;
+  $('#runStrip').innerHTML = tl.map(s => `<i style="flex:${s.sec};--c:${TYPES[s.type].color}"></i>`).join('');
   startTicker(); renderRun();
 }
 
@@ -383,7 +384,11 @@ function renderRun() {
   const ms = elapsedMs();
   const { idx, seg, remain } = locate(ms);
   el.style.setProperty('--seg', TYPES[seg.type].color);
-  el.className = run.running ? '' : 'paused';
+  const ending = run.running && settings.countdown > 0 && remain <= settings.countdown;
+  el.className = (run.running ? '' : 'paused') + (ending ? ' ending' : '');
+  const strip = $('#runStrip').children;
+  for (let i = 0; i < strip.length; i++) strip[i].className = i < idx ? 'past' : i === idx ? 'now' : '';
+  if (strip[idx]) strip[idx].style.setProperty('--p', `${clamp((1 - remain / seg.sec) * 100, 0, 100)}%`);
   $('#runName').textContent = run.running ? seg.name : `${seg.name}（暫停）`;
   $('#runClock').textContent = fmt(Math.ceil(remain));
   $('#runBarFill').style.width = `${clamp((1 - remain / seg.sec) * 100, 0, 100)}%`;
@@ -410,7 +415,7 @@ function summaryName(w) {
 
 const durHTML = (key, sec) => {
   const m = Math.floor(sec / 60), s = sec % 60;
-  return `<span class="dur"><input type="number" inputmode="numeric" min="0" max="99" data-dur="${key}" data-part="m" value="${m}">分<input type="number" inputmode="numeric" min="0" max="59" data-dur="${key}" data-part="s" value="${s}">秒</span>`;
+  return `<span class="dur"><input type="number" inputmode="numeric" min="0" max="99" data-dur="${key}" data-part="m" value="${m}" aria-label="分鐘">分<input type="number" inputmode="numeric" min="0" max="59" data-dur="${key}" data-part="s" value="${s}" aria-label="秒">秒</span>`;
 };
 const switchHTML = (key, on) => `<label class="switch"><input type="checkbox" data-toggle="${key}" ${on ? 'checked' : ''}><span></span></label>`;
 
@@ -431,20 +436,21 @@ function renderIdle() {
   } else {
     h += `<p class="note">每一組依序跑完下面所有段落，每段開始時會語音報出名稱與時間。${settings.voice && settings.engine === 'clips' ? '（預錄語音會把自訂段名唸成它的類型）' : ''}</p>`;
     w.segments.forEach((s, i) => {
-      h += `<div class="seg" data-i="${i}">
-        <div class="stripe" style="background:${TYPES[s.type].color}"></div>
-        <div class="body">
-          <input class="name" data-seg="name" value="${esc(s.name)}" placeholder="${TYPES[s.type].label}" maxlength="20">
-          <div class="line2">
-            ${durHTML('seg.' + i, s.sec)}
-            <span class="types">${['mid', 'hard', 'rest'].map(t => `<button data-type="${t}" class="${s.type === t ? 'on' : ''}" style="${s.type === t ? `background:${TYPES[t].color}` : ''}">${TYPES[t].label}</button>`).join('')}</span>
-          </div>
+      const last = w.segments.length - 1;
+      h += `<div class="seg" data-i="${i}" style="--c:${TYPES[s.type].color}">
+        <div class="seg-row">
+          <span class="seg-no">${i + 1}</span>
+          <input class="name" data-seg="name" value="${esc(s.name)}" placeholder="${TYPES[s.type].label}" maxlength="20" aria-label="第 ${i + 1} 段名稱">
+          <button class="icon-btn" data-act="del" aria-label="刪除第 ${i + 1} 段" ${last === 0 ? 'disabled' : ''}><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
         </div>
-        <div class="tools">
-          <button data-act="up" aria-label="上移">▲</button>
-          <button data-act="down" aria-label="下移">▼</button>
-          <button data-act="del" aria-label="刪除">✕</button>
+        <div class="seg-row">
+          ${durHTML('seg.' + i, s.sec)}
+          <span class="seg-move">
+            <button class="icon-btn" data-act="up" aria-label="上移第 ${i + 1} 段" ${i === 0 ? 'disabled' : ''}><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="m18 15-6-6-6 6"/></svg></button>
+            <button class="icon-btn" data-act="down" aria-label="下移第 ${i + 1} 段" ${i === last ? 'disabled' : ''}><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+          </span>
         </div>
+        <div class="types" role="radiogroup" aria-label="強度">${['mid', 'hard', 'rest'].map(t => `<button role="radio" aria-checked="${s.type === t}" data-type="${t}" class="${s.type === t ? 'on' : ''}" style="--tc:${TYPES[t].color}">${TYPES[t].label}</button>`).join('')}</div>
       </div>`;
     });
     h += `<button class="add" data-act="add">＋ 新增段落</button>`;
@@ -641,7 +647,11 @@ let currentTab = 'timer';
 function showTab(name) {
   currentTab = name;
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('on', t.id === 'tab-' + name));
-  document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === name));
+  document.querySelectorAll('#tabs button').forEach(b => {
+    const on = b.dataset.tab === name;
+    b.classList.toggle('on', on);
+    if (on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+  });
   if (name === 'timer') renderIdle();
   if (name === 'plans') renderPlans();
   if (name === 'log') renderLog();
